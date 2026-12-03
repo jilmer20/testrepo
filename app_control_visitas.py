@@ -128,24 +128,32 @@ def obtener_conteo_visitas_comercio(comercio_nombre):
             return 0
     return 0
 
-def migrar_csv_con_estado():
+def migrar_csv_columnas():
+    """Agrega dinámicamente las columnas geográficas al CSV existente sin borrar datos."""
     if not os.path.exists(RUTA_AUDITORIA):
         return
     try:
         df_check = pd.read_csv(RUTA_AUDITORIA, nrows=0)
-        if 'Estado' in df_check.columns:
-            return
         df_full = pd.read_csv(RUTA_AUDITORIA)
-        if 'Sucursal' in df_full.columns:
-            pos = df_full.columns.get_loc('Sucursal') + 1
-        else:
-            pos = 0
-        df_full.insert(pos, 'Estado', '')
+        
+        nuevas_cols = ['Estado', 'Municipio', 'Parroquia']
+        cols_faltantes = [c for c in nuevas_cols if c not in df_check.columns]
+        
+        if not cols_faltantes:
+            return
+            
+        # Insertar en orden lógico después de Sucursal
+        pos = df_full.columns.get_loc('Sucursal') + 1 if 'Sucursal' in df_full.columns else 0
+        for col in nuevas_cols:
+            if col not in df_full.columns:
+                df_full.insert(pos, col, '')
+                pos += 1
+                
         df_full.to_csv(RUTA_AUDITORIA, index=False, encoding='utf-8-sig')
     except Exception:
         pass
 
-migrar_csv_con_estado()
+migrar_csv_columnas()
 
 # =============================================================================
 # MODO 1: REGISTRO DE VISITAS DE CAMPO (ASESORES DE VENTA)
@@ -161,54 +169,70 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
         st.stop()
 
     columnas_lower = {col.lower(): col for col in df_prospectos.columns}
-    col_sucursal = columnas_lower.get('sucursal', df_prospectos.columns[0])
-    col_estado   = columnas_lower.get('estado', None)
+    
+    # Búsqueda dinámica de columnas
+    col_sucursal  = columnas_lower.get('sucursal', df_prospectos.columns[0])
+    col_estado    = columnas_lower.get('estado', None)
+    col_municipio = columnas_lower.get('municipio', None)
+    col_parroquia = columnas_lower.get('parroquia', None)
 
-    # =========================================================================
     # 🛠️ SOLUCIÓN A DUPLICADOS (Normalización de texto)
-    # =========================================================================
     def normalizar_texto(valor):
         if pd.isna(valor):
             return valor
-        # Convierte a string, quita espacios extra y pone Primera Letra Mayúscula
         return str(valor).strip().title()
 
-    # Normalizamos la columna Sucursal en el DataFrame
-    df_prospectos[col_sucursal] = df_prospectos[col_sucursal].apply(normalizar_texto)
-    
-    # Normalizamos la columna Estado si existe
-    if col_estado and col_estado in df_prospectos.columns:
-        df_prospectos[col_estado] = df_prospectos[col_estado].apply(normalizar_texto)
-    # =========================================================================
+    # Normalizamos todas las columnas geográficas en el DataFrame
+    cols_geograficas = [col_sucursal, col_estado, col_municipio, col_parroquia]
+    for col in cols_geograficas:
+        if col and col in df_prospectos.columns:
+            df_prospectos[col] = df_prospectos[col].apply(normalizar_texto)
 
-    # 1) SUCURSAL (Ya no habrá duplicados aquí)
+    # --- INICIO DEL FILTRO EN CASCADA ---
+    
+    # 1) SUCURSAL
     sucursales_disponibles = sorted(df_prospectos[col_sucursal].dropna().unique())
     sucursal_sel = st.selectbox("🏢 1. Selecciona tu Sucursal:", sucursales_disponibles)
+    
+    df_actual = df_prospectos[df_prospectos[col_sucursal] == sucursal_sel].copy()
 
-    df_sucursal = df_prospectos[df_prospectos[col_sucursal] == sucursal_sel].copy()
-
-    # 2) ESTADO (en cascada, solo si hay columna Estado)
+    # 2) ESTADO
     estado_sel = ""
-    df_estado = df_sucursal
-    if col_estado and col_estado != col_sucursal:
-        estados_disponibles = sorted(df_sucursal[col_estado].dropna().unique())
-        if len(estados_disponibles) > 0:
+    if col_estado and col_estado in df_actual.columns:
+        estados_disponibles = sorted(df_actual[col_estado].dropna().unique())
+        if estados_disponibles:
             estado_sel = st.selectbox("🗺️ 2. Selecciona tu Estado:", estados_disponibles)
-            df_estado = df_sucursal[df_sucursal[col_estado] == estado_sel].copy()
-        else:
-            st.warning("⚠️ La sucursal seleccionada no tiene estados asociados.")
+            df_actual = df_actual[df_actual[col_estado] == estado_sel].copy()
 
-    # 3) ASESOR (en cascada)
+    # 3) MUNICIPIO
+    municipio_sel = ""
+    if col_municipio and col_municipio in df_actual.columns:
+        municipios_disponibles = sorted(df_actual[col_municipio].dropna().unique())
+        if municipios_disponibles:
+            municipio_sel = st.selectbox("🏙️ 3. Selecciona tu Municipio:", municipios_disponibles)
+            df_actual = df_actual[df_actual[col_municipio] == municipio_sel].copy()
+
+    # 4) PARROQUIA
+    parroquia_sel = ""
+    if col_parroquia and col_parroquia in df_actual.columns:
+        parroquias_disponibles = sorted(df_actual[col_parroquia].dropna().unique())
+        if parroquias_disponibles:
+            parroquia_sel = st.selectbox("🏘️ 4. Selecciona tu Parroquia:", parroquias_disponibles)
+            df_actual = df_actual[df_actual[col_parroquia] == parroquia_sel].copy()
+
+    # 5) ASESOR
     col_asesor = columnas_lower.get('id-nombre', columnas_lower.get('id_vendedor', 'Asesor'))
-    vendedores_disponibles = sorted(df_estado[col_asesor].dropna().astype(str).unique())
+    vendedores_disponibles = sorted(df_actual[col_asesor].dropna().astype(str).unique())
 
     if len(vendedores_disponibles) == 0:
-        st.warning("⚠️ No hay asesores disponibles para la combinación Sucursal / Estado seleccionada.")
+        st.warning("⚠️ No hay asesores disponibles para la zona seleccionada.")
         st.stop()
 
-    vendedor_sel = st.selectbox("👤 3. Selecciona tu Asesor (ID - Nombre):", vendedores_disponibles)
+    vendedor_sel = st.selectbox("👤 5. Selecciona tu Asesor (ID - Nombre):", vendedores_disponibles)
 
-    df_vendedor_total = df_estado[df_estado[col_asesor].astype(str) == vendedor_sel].copy()
+    df_vendedor_total = df_actual[df_actual[col_asesor].astype(str) == vendedor_sel].copy()
+
+    # --- FIN DEL FILTRO EN CASCADA ---
 
     completados_lista = obtener_comercios_finalizados()
     col_nombre = columnas_lower.get('nombre', 'Nombre')
@@ -340,10 +364,13 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
 
                     fecha_hora_caracas = obtener_fecha_hora_actual()
 
+                    # Incluimos Municipio y Parroquia en el registro final
                     registro = pd.DataFrame([{
                         'Fecha_Hora': fecha_hora_caracas,
                         'Sucursal': sucursal_sel,
                         'Estado': estado_sel,
+                        'Municipio': municipio_sel,
+                        'Parroquia': parroquia_sel,
                         'Asesor': vendedor_sel,
                         'Comercio': prospecto_sel_nombre,
                         'Estatus': estatus_visita,
@@ -366,7 +393,7 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
                     if not os.path.exists(RUTA_AUDITORIA):
                         registro.to_csv(RUTA_AUDITORIA, index=False, encoding='utf-8-sig')
                     else:
-                        migrar_csv_con_estado()
+                        migrar_csv_columnas()
                         registro.to_csv(RUTA_AUDITORIA, mode='a', header=False, index=False, encoding='utf-8-sig')
 
                     if 'foto_comprimida_bytes' in st.session_state:
