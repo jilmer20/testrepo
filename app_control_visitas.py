@@ -12,13 +12,17 @@ from PIL import Image, ImageOps
 import streamlit as st
 from streamlit_js_eval import get_geolocation
 
+# --- NUEVAS LIBRERÍAS PARA GOOGLE SHEETS ---
+import gspread
+from google.oauth2.service_account import Credentials
+
 # -----------------------------------------------------------------------------
 # 1. CONFIGURACIÓN DE LA INTERFAZ MÓVIL Y ESTILOS
 # -----------------------------------------------------------------------------
 st.set_page_config(page_title="Control de Visitas GeoLab", page_icon="📍", layout="centered")
 
-RUTA_AUDITORIA = "Auditoria_Visitas_Campo.csv"
 CARPETA_FOTOS = "Fotos_Evidencia"
+ID_HOJA_GOOGLE = "1g_s2Er8BAYDDJ09Rpbq_Mbssv_K9mXROLBHxfC5eQck"
 
 if not os.path.exists(CARPETA_FOTOS):
     os.makedirs(CARPETA_FOTOS)
@@ -26,6 +30,21 @@ if not os.path.exists(CARPETA_FOTOS):
 if 'cam_key_id' not in st.session_state:
     st.session_state['cam_key_id'] = 0
 
+# -----------------------------------------------------------------------------
+# CONEXIÓN A GOOGLE SHEETS
+# -----------------------------------------------------------------------------
+@st.cache_resource
+def get_gsheets_client():
+    """Crea y cachea el cliente de Google Sheets usando los secretos."""
+    creds = Credentials.from_service_account_info(
+        st.secrets["connections"]["gsheets"],
+        scopes=["https://www.googleapis.com/auth/spreadsheets"]
+    )
+    return gspread.authorize(creds)
+
+# -----------------------------------------------------------------------------
+# SIDEBAR
+# -----------------------------------------------------------------------------
 st.sidebar.title("📌 Menú GeoLab")
 modo_app = st.sidebar.radio("Selecciona el perfil:", [
     "📱 Registro de Visitas (Vendedor)", 
@@ -34,16 +53,16 @@ modo_app = st.sidebar.radio("Selecciona el perfil:", [
 
 st.sidebar.divider()
 
-if st.sidebar.button("🔄 Recargar Datos del Excel", use_container_width=True):
+if st.sidebar.button("🔄 Recargar Datos de la Nube", use_container_width=True):
     st.cache_data.clear()
     if 'foto_comprimida_bytes' in st.session_state:
         del st.session_state['foto_comprimida_bytes']
     st.session_state['cam_key_id'] += 1
-    st.sidebar.success("¡Caché borrada! Leyendo la versión más reciente del Excel...")
+    st.sidebar.success("¡Caché borrada! Leyendo la versión más reciente de Google Sheets...")
     st.rerun()
 
 # -----------------------------------------------------------------------------
-# 2. FUNCIONES DE APOYO, ZONA HORARIA VENEZUELA Y OPTIMIZACIÓN
+# 2. FUNCIONES DE APOYO, ZONA HORARIA Y OPTIMIZACIÓN
 # -----------------------------------------------------------------------------
 def obtener_fecha_hora_actual():
     try:
@@ -84,6 +103,7 @@ def comprimir_y_procesar_foto(bytes_imagen, max_dimension=1280, calidad=75):
         return None
 
 def guardar_foto_disco(bytes_comprimidos, comercio_nombre):
+    # NOTA: Esto sigue guardando localmente. Se perderá si Streamlit Cloud se reinicia.
     if not bytes_comprimidos:
         return ""
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -103,57 +123,44 @@ def cargar_prospectos():
     df.columns = df.columns.str.strip()
     return df
 
+# --- FUNCIONES DE LECTURA DESDE GOOGLE SHEETS ---
+@st.cache_data(ttl=60)
 def obtener_comercios_finalizados():
-    if os.path.exists(RUTA_AUDITORIA):
-        try:
-            df_aud = pd.read_csv(RUTA_AUDITORIA)
-            if 'Comercio' in df_aud.columns and 'Estatus' in df_aud.columns:
-                estatus_reintento = ["Cerrado temporalmente", "No desea ser visitado", "Cerrado", "No interesado"]
-                definitivos = df_aud[~df_aud['Estatus'].isin(estatus_reintento)]['Comercio'].unique().tolist()
-                df_reintentos = df_aud[df_aud['Estatus'].isin(estatus_reintento)]
-                conteo_reintentos = df_reintentos.groupby('Comercio').size()
-                descartados_segunda_visita = conteo_reintentos[conteo_reintentos >= 2].index.tolist()
-                return list(set(definitivos + descartados_segunda_visita))
-        except Exception:
+    try:
+        client = get_gsheets_client()
+        sheet = client.open_by_key(ID_HOJA_GOOGLE).sheet1
+        data = sheet.get_all_records()
+        if not data:
             return []
+        
+        df_aud = pd.DataFrame(data)
+        if 'Comercio' in df_aud.columns and 'Estatus' in df_aud.columns:
+            estatus_reintento = ["Cerrado temporalmente", "No desea ser visitado", "Cerrado", "No interesado"]
+            definitivos = df_aud[~df_aud['Estatus'].isin(estatus_reintento)]['Comercio'].unique().tolist()
+            df_reintentos = df_aud[df_aud['Estatus'].isin(estatus_reintento)]
+            conteo_reintentos = df_reintentos.groupby('Comercio').size()
+            descartados_segunda_visita = conteo_reintentos[conteo_reintentos >= 2].index.tolist()
+            return list(set(definitivos + descartados_segunda_visita))
+    except Exception as e:
+        print(f"Error leyendo finalizados de GSheets: {e}")
+        return []
     return []
 
+@st.cache_data(ttl=60)
 def obtener_conteo_visitas_comercio(comercio_nombre):
-    if os.path.exists(RUTA_AUDITORIA):
-        try:
-            df_aud = pd.read_csv(RUTA_AUDITORIA)
-            if 'Comercio' in df_aud.columns:
-                return len(df_aud[df_aud['Comercio'] == comercio_nombre])
-        except Exception:
+    try:
+        client = get_gsheets_client()
+        sheet = client.open_by_key(ID_HOJA_GOOGLE).sheet1
+        data = sheet.get_all_records()
+        if not data:
             return 0
+        df_aud = pd.DataFrame(data)
+        if 'Comercio' in df_aud.columns:
+            return len(df_aud[df_aud['Comercio'] == comercio_nombre])
+    except Exception as e:
+        print(f"Error leyendo conteo de GSheets: {e}")
     return 0
 
-def migrar_csv_columnas():
-    """Agrega dinámicamente las columnas geográficas al CSV existente sin borrar datos."""
-    if not os.path.exists(RUTA_AUDITORIA):
-        return
-    try:
-        df_check = pd.read_csv(RUTA_AUDITORIA, nrows=0)
-        df_full = pd.read_csv(RUTA_AUDITORIA)
-        
-        nuevas_cols = ['Estado', 'Municipio', 'Parroquia']
-        cols_faltantes = [c for c in nuevas_cols if c not in df_check.columns]
-        
-        if not cols_faltantes:
-            return
-            
-        # Insertar en orden lógico después de Sucursal
-        pos = df_full.columns.get_loc('Sucursal') + 1 if 'Sucursal' in df_full.columns else 0
-        for col in nuevas_cols:
-            if col not in df_full.columns:
-                df_full.insert(pos, col, '')
-                pos += 1
-                
-        df_full.to_csv(RUTA_AUDITORIA, index=False, encoding='utf-8-sig')
-    except Exception:
-        pass
-
-migrar_csv_columnas()
 
 # =============================================================================
 # MODO 1: REGISTRO DE VISITAS DE CAMPO (ASESORES DE VENTA)
@@ -170,33 +177,27 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
 
     columnas_lower = {col.lower(): col for col in df_prospectos.columns}
     
-    # Búsqueda dinámica de columnas
     col_sucursal  = columnas_lower.get('sucursal', df_prospectos.columns[0])
     col_estado    = columnas_lower.get('estado', None)
     col_municipio = columnas_lower.get('municipio', None)
     col_parroquia = columnas_lower.get('parroquia', None)
 
-    # 🛠️ SOLUCIÓN A DUPLICADOS (Normalización de texto)
     def normalizar_texto(valor):
         if pd.isna(valor):
             return valor
         return str(valor).strip().title()
 
-    # Normalizamos todas las columnas geográficas en el DataFrame
     cols_geograficas = [col_sucursal, col_estado, col_municipio, col_parroquia]
     for col in cols_geograficas:
         if col and col in df_prospectos.columns:
             df_prospectos[col] = df_prospectos[col].apply(normalizar_texto)
 
     # --- INICIO DEL FILTRO EN CASCADA ---
-    
-    # 1) SUCURSAL
     sucursales_disponibles = sorted(df_prospectos[col_sucursal].dropna().unique())
     sucursal_sel = st.selectbox("🏢 1. Selecciona tu Sucursal:", sucursales_disponibles)
     
     df_actual = df_prospectos[df_prospectos[col_sucursal] == sucursal_sel].copy()
 
-    # 2) ESTADO
     estado_sel = ""
     if col_estado and col_estado in df_actual.columns:
         estados_disponibles = sorted(df_actual[col_estado].dropna().unique())
@@ -204,7 +205,6 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
             estado_sel = st.selectbox("🗺️ 2. Selecciona tu Estado:", estados_disponibles)
             df_actual = df_actual[df_actual[col_estado] == estado_sel].copy()
 
-    # 3) MUNICIPIO
     municipio_sel = ""
     if col_municipio and col_municipio in df_actual.columns:
         municipios_disponibles = sorted(df_actual[col_municipio].dropna().unique())
@@ -212,7 +212,6 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
             municipio_sel = st.selectbox("🏙️ 3. Selecciona tu Municipio:", municipios_disponibles)
             df_actual = df_actual[df_actual[col_municipio] == municipio_sel].copy()
 
-    # 4) PARROQUIA
     parroquia_sel = ""
     if col_parroquia and col_parroquia in df_actual.columns:
         parroquias_disponibles = sorted(df_actual[col_parroquia].dropna().unique())
@@ -220,7 +219,6 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
             parroquia_sel = st.selectbox("🏘️ 4. Selecciona tu Parroquia:", parroquias_disponibles)
             df_actual = df_actual[df_actual[col_parroquia] == parroquia_sel].copy()
 
-    # 5) ASESOR
     col_asesor = columnas_lower.get('id-nombre', columnas_lower.get('id_vendedor', 'Asesor'))
     vendedores_disponibles = sorted(df_actual[col_asesor].dropna().astype(str).unique())
 
@@ -229,9 +227,7 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
         st.stop()
 
     vendedor_sel = st.selectbox("👤 5. Selecciona tu Asesor (ID - Nombre):", vendedores_disponibles)
-
     df_vendedor_total = df_actual[df_actual[col_asesor].astype(str) == vendedor_sel].copy()
-
     # --- FIN DEL FILTRO EN CASCADA ---
 
     completados_lista = obtener_comercios_finalizados()
@@ -252,7 +248,6 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
         col_lon = columnas_lower.get('longitud', columnas_lower.get('lon', 'Longitud'))
 
         prospecto_sel_nombre = st.selectbox("🏪 Selecciona el comercio a visitar:", df_vendedor_pendiente[col_nombre].values)
-
         row_prospecto = df_vendedor_pendiente[df_vendedor_pendiente[col_nombre] == prospecto_sel_nombre].iloc[0]
 
         lat_target = float(str(row_prospecto[col_lat]).replace(',', '.'))
@@ -305,14 +300,14 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
                     "Clausurado",
                     "No interesado", 
                     "Local no existe / Cambió de rubro"
-                ])
+                ], key="w_estatus_visita")
 
                 codigo_cliente_input = ""
                 if estatus_visita == "Cliente Existente":
-                    codigo_cliente_input = st.text_input("🆔 Código del Cliente (* Obligatorio):", placeholder="Ej: 001234").strip()
+                    codigo_cliente_input = st.text_input("🆔 Código del Cliente (* Obligatorio):", placeholder="Ej: 001234", key="w_codigo_cliente").strip()
 
                 st.markdown("#### 📸 Captura de Evidencia Fotográfica (En Vivo)")
-
+                
                 cam_key = f"cam_widget_{st.session_state['cam_key_id']}"
                 foto_camara = st.camera_input("Tomar foto del local en tiempo real", key=cam_key)
 
@@ -324,18 +319,18 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
                     st.success("📸 **Foto procesada y asegurada en el sistema.**")
                     st.image(st.session_state['foto_comprimida_bytes'], caption="Vista previa comprimida (~150 KB)", width=250)
 
-                rif_cliente_input = st.text_input("📄 Número de RIF del Cliente (Sin guiones, Ej: J123456780) (* Obligatorio para visitas efectivas):")
-                telefono_add = st.text_input("📞 Teléfono Adicional / Contacto Secundario:")
+                rif_cliente_input = st.text_input("📄 Número de RIF del Cliente (Sin guiones, Ej: J123456780) (* Obligatorio para visitas efectivas):", key="w_rif_cliente")
+                telefono_add = st.text_input("📞 Teléfono Adicional / Contacto Secundario:", key="w_telefono_add")
 
                 st.markdown("---")
                 st.markdown("#### 📊 Encuesta de Mercado (Opcional)")
 
-                trabaja_bebidas_alimentos = st.radio("¿Vende o trabaja Ud. con Bebidas y Alimentos?", ["Sin responder", "SI", "NO"], horizontal=True)
-                trabaja_embutidos = st.radio("¿Vende o trabaja Ud. con embutidos?", ["Sin responder", "SI", "NO"], horizontal=True)
-                cuales_embutidos = st.text_input("¿Cuáles embutidos trabaja? (Opcional):")
-                posee_nevera = st.radio("¿Posee Nevera / Exhibidor Refrigerado?", ["Sin responder", "SI", "NO"], horizontal=True)
-                posee_rebanadora = st.radio("¿Posee rebanadora?", ["Sin responder", "SI", "NO"], horizontal=True)
-                observaciones = st.text_area("Observaciones de la visita:")
+                trabaja_bebidas_alimentos = st.radio("¿Vende o trabaja Ud. con Bebidas y Alimentos?", ["Sin responder", "SI", "NO"], horizontal=True, key="w_trabaja_bebidas")
+                trabaja_embutidos = st.radio("¿Vende o trabaja Ud. con embutidos?", ["Sin responder", "SI", "NO"], horizontal=True, key="w_trabaja_embutidos")
+                cuales_embutidos = st.text_input("¿Cuáles embutidos trabaja? (Opcional):", key="w_cuales_embutidos")
+                posee_nevera = st.radio("¿Posee Nevera / Exhibidor Refrigerado?", ["Sin responder", "SI", "NO"], horizontal=True, key="w_posee_nevera")
+                posee_rebanadora = st.radio("¿Posee rebanadora?", ["Sin responder", "SI", "NO"], horizontal=True, key="w_posee_rebanadora")
+                observaciones = st.text_area("Observaciones de la visita:", key="w_observaciones")
 
                 if st.button("📌 Registrar Visita y Guardar Check-in", type="primary", use_container_width=True):
 
@@ -364,40 +359,52 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
 
                     fecha_hora_caracas = obtener_fecha_hora_actual()
 
-                    # Incluimos Municipio y Parroquia en el registro final
-                    registro = pd.DataFrame([{
-                        'Fecha_Hora': fecha_hora_caracas,
-                        'Sucursal': sucursal_sel,
-                        'Estado': estado_sel,
-                        'Municipio': municipio_sel,
-                        'Parroquia': parroquia_sel,
-                        'Asesor': vendedor_sel,
-                        'Comercio': prospecto_sel_nombre,
-                        'Estatus': estatus_visita,
-                        'Codigo_Cliente': codigo_cliente_input,
-                        'Intento_Numero': num_intentos_previos + 1,
-                        'RIF_Cliente': rif_limpio,
-                        'Telefono_Adicional': telefono_add,
-                        'Trabaja_Bebidas_Alimentos': trabaja_bebidas_alimentos,
-                        'Trabaja_Embutidos': trabaja_embutidos,
-                        'Cuales_Embutidos': cuales_embutidos,
-                        'Posee_Nevera': posee_nevera,
-                        'Posee_Rebanadora': posee_rebanadora,
-                        'Distancia_Metros': distancia_m,
-                        'Lat_GPS_Vendedor': lat_vendedor,
-                        'Lon_GPS_Vendedor': lon_vendedor,
-                        'Ruta_Foto_Evidencia': ruta_foto_guardada,
-                        'Observaciones': observaciones
-                    }])
+                    # =========================================================
+                    # GUARDADO EN GOOGLE SHEETS
+                    # =========================================================
+                    fila = [
+                        fecha_hora_caracas, sucursal_sel, estado_sel, municipio_sel,
+                        parroquia_sel, vendedor_sel, prospecto_sel_nombre, estatus_visita,
+                        codigo_cliente_input, num_intentos_previos + 1, rif_limpio,
+                        telefono_add, trabaja_bebidas_alimentos, trabaja_embutidos,
+                        cuales_embutidos, posee_nevera, posee_rebanadora, distancia_m,
+                        lat_vendedor, lon_vendedor, ruta_foto_guardada, observaciones
+                    ]
 
-                    if not os.path.exists(RUTA_AUDITORIA):
-                        registro.to_csv(RUTA_AUDITORIA, index=False, encoding='utf-8-sig')
-                    else:
-                        migrar_csv_columnas()
-                        registro.to_csv(RUTA_AUDITORIA, mode='a', header=False, index=False, encoding='utf-8-sig')
+                    try:
+                        client = get_gsheets_client()
+                        sheet = client.open_by_key(ID_HOJA_GOOGLE).sheet1
+                        
+                        # Si la hoja está vacía, escribe primero los encabezados
+                        if not sheet.get_all_values():
+                            encabezados = [
+                                'Fecha_Hora', 'Sucursal', 'Estado', 'Municipio', 'Parroquia',
+                                'Asesor', 'Comercio', 'Estatus', 'Codigo_Cliente', 'Intento_Numero',
+                                'RIF_Cliente', 'Telefono_Adicional', 'Trabaja_Bebidas_Alimentos',
+                                'Trabaja_Embutidos', 'Cuales_Embutidos', 'Posee_Nevera',
+                                'Posee_Rebanadora', 'Distancia_Metros', 'Lat_GPS_Vendedor',
+                                'Lon_GPS_Vendedor', 'Ruta_Foto_Evidencia', 'Observaciones'
+                            ]
+                            sheet.append_row(encabezados)
+                        
+                        sheet.append_row(fila)
+                    except Exception as e:
+                        st.error(f"❌ **Error de conexión:** No se pudo guardar en Google Sheets. Detalles: {e}")
+                        st.stop()
 
+                    # Limpiar el formulario tras guardar
                     if 'foto_comprimida_bytes' in st.session_state:
                         del st.session_state['foto_comprimida_bytes']
+                    
+                    llaves_a_borrar = [
+                        "w_estatus_visita", "w_codigo_cliente", "w_rif_cliente", 
+                        "w_telefono_add", "w_trabaja_bebidas", "w_trabaja_embutidos", 
+                        "w_cuales_embutidos", "w_posee_nevera", "w_posee_rebanadora", 
+                        "w_observaciones"
+                    ]
+                    for llave in llaves_a_borrar:
+                        if llave in st.session_state:
+                            del st.session_state[llave]
 
                     st.session_state['cam_key_id'] += 1
                     st.cache_data.clear()
@@ -406,7 +413,7 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
                     if estatus_visita in ["Cerrado", "No interesado"] and num_intentos_previos == 0:
                         st.warning("⚠️ **Visita Registrada (1er Intento):** El prospecto se mantendrá en tu lista para una segunda visita de verificación.")
                     else:
-                        st.success("🎉 **¡Visita Auditada con Éxito!** Registro guardado. Lista de prospectos actualizada.")
+                        st.success("🎉 **¡Visita Auditada con Éxito!** Registro guardado en la nube. Lista actualizada.")
 
                     st.rerun()
             else:
@@ -425,47 +432,57 @@ elif modo_app == "🔐 Panel Admin / Auditoría":
     if password == "Geolab2026":
         st.success("🔓 Acceso concedido")
 
-        if os.path.exists(RUTA_AUDITORIA):
-            df_auditoria = pd.read_csv(RUTA_AUDITORIA)
+        try:
+            client = get_gsheets_client()
+            sheet = client.open_by_key(ID_HOJA_GOOGLE).sheet1
+            data = sheet.get_all_records()
+            
+            if len(data) > 0:
+                df_auditoria = pd.DataFrame(data)
 
-            st.subheader("📊 Resumen General de Visitas")
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Total Visitas Auditadas", len(df_auditoria))
+                st.subheader("📊 Resumen General de Visitas")
+                col1, col2, col3 = st.columns(3)
+                col1.metric("Total Visitas Auditadas", len(df_auditoria))
 
-            col_asesor_aud = 'Asesor' if 'Asesor' in df_auditoria.columns else 'id_vendedor'
-            col2_val = df_auditoria[col_asesor_aud].nunique() if col_asesor_aud in df_auditoria.columns else 0
-            col2.metric("Asesores Activos", col2_val)
+                col_asesor_aud = 'Asesor' if 'Asesor' in df_auditoria.columns else 'id_vendedor'
+                col2_val = df_auditoria[col_asesor_aud].nunique() if col_asesor_aud in df_auditoria.columns else 0
+                col2.metric("Asesores Activos", col2_val)
 
-            col3.metric("Visitas Efectivas", len(df_auditoria[df_auditoria['Estatus'].str.contains("Efectiva", na=False)]))
+                col3.metric("Visitas Efectivas", len(df_auditoria[df_auditoria['Estatus'].str.contains("Efectiva", na=False)]))
 
-            st.subheader("📋 Registro Detallado de Check-ins y Encuesta")
-            st.dataframe(df_auditoria, use_container_width=True)
+                st.subheader("📋 Registro Detallado de Check-ins y Encuesta")
+                st.dataframe(df_auditoria, use_container_width=True)
 
-            st.subheader("🖼️ Visor de Evidencias Fotográficas")
-            df_con_fotos = df_auditoria[df_auditoria['Ruta_Foto_Evidencia'].notna() & (df_auditoria['Ruta_Foto_Evidencia'] != "")]
+                st.subheader("🖼️ Visor de Evidencias Fotográficas")
+                df_con_fotos = df_auditoria[df_auditoria['Ruta_Foto_Evidencia'].notna() & (df_auditoria['Ruta_Foto_Evidencia'] != "")]
 
-            if len(df_con_fotos) > 0:
-                comercio_foto_sel = st.selectbox("Selecciona un comercio para ver su foto de evidencia:", df_con_fotos['Comercio'].unique())
-                registro_foto = df_con_fotos[df_con_fotos['Comercio'] == comercio_foto_sel].iloc[-1]
+                if len(df_con_fotos) > 0:
+                    comercio_foto_sel = st.selectbox("Selecciona un comercio para ver su foto de evidencia:", df_con_fotos['Comercio'].unique())
+                    registro_foto = df_con_fotos[df_con_fotos['Comercio'] == comercio_foto_sel].iloc[-1]
 
-                ruta_img = registro_foto['Ruta_Foto_Evidencia']
-                if os.path.exists(ruta_img):
-                    st.image(ruta_img, caption=f"Foto evidencia de {comercio_foto_sel} - Estatus: {registro_foto['Estatus']}")
+                    ruta_img = registro_foto['Ruta_Foto_Evidencia']
+                    if os.path.exists(ruta_img):
+                        st.image(ruta_img, caption=f"Foto evidencia de {comercio_foto_sel} - Estatus: {registro_foto['Estatus']}")
+                    else:
+                        st.warning("La foto registrada se perdió porque el servidor se reinició, pero los datos de texto están a salvo en Google Sheets.")
                 else:
-                    st.warning("La foto registrada no se encuentra en el servidor.")
+                    st.info("No hay fotos de evidencia guardadas aún.")
+
+                csv_data = df_auditoria.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
+
+                st.download_button(
+                    label="📥 Descargar Reporte Completo de Visitas (CSV / Excel)",
+                    data=csv_data,
+                    file_name=f"Reporte_Auditoria_Visitas_{datetime.now().strftime('%Y%m%d')}.csv",
+                    mime="text/csv",
+                    use_container_width=True
+                )
             else:
-                st.info("No hay fotos de evidencia guardadas aún.")
-
-            csv_data = df_auditoria.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
-
-            st.download_button(
-                label="📥 Descargar Reporte Completo de Visitas (CSV / Excel)",
-                data=csv_data,
-                file_name=f"Reporte_Auditoria_Visitas_{datetime.now().strftime('%Y%m%d')}.csv",
-                mime="text/csv",
-                use_container_width=True
-            )
-        else:
-            st.info("ℹ️ Aún no hay registros de visitas capturados en el sistema.")
+                st.info("ℹ️ Aún no hay registros de visitas capturados en Google Sheets. ¡Realiza tu primera visita!")
+                
+        except Exception as e:
+            st.error(f"❌ Error de conexión al panel de administración: {e}")
+            st.info("Verifica que tu archivo secrets.toml esté bien configurado.")
+            
     elif password != "":
         st.error("🔑 Clave de acceso incorrecta.")
