@@ -12,17 +12,21 @@ from PIL import Image, ImageOps
 import streamlit as st
 from streamlit_js_eval import get_geolocation
 
-# --- NUEVAS LIBRERÍAS PARA GOOGLE SHEETS ---
+# --- LIBRERÍAS PARA GOOGLE SHEETS Y DRIVE ---
 import gspread
 from google.oauth2.service_account import Credentials
+from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseUpload
 
 # -----------------------------------------------------------------------------
-# 1. CONFIGURACIÓN DE LA INTERFAZ MÓVIL Y ESTILOS
+# 1. CONFIGURACIÓN
 # -----------------------------------------------------------------------------
 st.set_page_config(page_title="Control de Visitas GeoLab", page_icon="📍", layout="centered")
 
-CARPETA_FOTOS = "Fotos_Evidencia"
+RUTA_AUDITORIA = "Auditoria_Visitas_Campo.csv"
+CARPETA_FOTOS = "Fotos_Evidencia" # Mantenemos la carpeta local como respaldo temporal
 ID_HOJA_GOOGLE = "1g_s2Er8BAYDDJ09Rpbq_Mbssv_K9mXROLBHxfC5eQck"
+ID_CARPETA_DRIVE = "1v-EGjD6UJ8-wV4xGvxW1f78r5WxQyzsI" # <-- ¡CAMBIA ESTO!
 
 if not os.path.exists(CARPETA_FOTOS):
     os.makedirs(CARPETA_FOTOS)
@@ -30,39 +34,23 @@ if not os.path.exists(CARPETA_FOTOS):
 if 'cam_key_id' not in st.session_state:
     st.session_state['cam_key_id'] = 0
 
-# -----------------------------------------------------------------------------
-# CONEXIÓN A GOOGLE SHEETS
-# -----------------------------------------------------------------------------
+# --- CONEXIÓN A GOOGLE (SHEETS Y DRIVE) ---
 @st.cache_resource
-def get_gsheets_client():
-    """Crea y cachea el cliente de Google Sheets usando los secretos."""
+def get_google_services():
+    """Crea y cachea los clientes de Google Sheets y Drive."""
     creds = Credentials.from_service_account_info(
         st.secrets["connections"]["gsheets"],
-        scopes=["https://www.googleapis.com/auth/spreadsheets"]
+        scopes=[
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive"
+        ]
     )
-    return gspread.authorize(creds)
+    gsheets_client = gspread.authorize(creds)
+    drive_service = build('drive', 'v3', credentials=creds)
+    return gsheets_client, drive_service
 
 # -----------------------------------------------------------------------------
-# SIDEBAR
-# -----------------------------------------------------------------------------
-st.sidebar.title("📌 Menú GeoLab")
-modo_app = st.sidebar.radio("Selecciona el perfil:", [
-    "📱 Registro de Visitas (Vendedor)", 
-    "🔐 Panel Admin / Auditoría"
-])
-
-st.sidebar.divider()
-
-if st.sidebar.button("🔄 Recargar Datos de la Nube", use_container_width=True):
-    st.cache_data.clear()
-    if 'foto_comprimida_bytes' in st.session_state:
-        del st.session_state['foto_comprimida_bytes']
-    st.session_state['cam_key_id'] += 1
-    st.sidebar.success("¡Caché borrada! Leyendo la versión más reciente de Google Sheets...")
-    st.rerun()
-
-# -----------------------------------------------------------------------------
-# 2. FUNCIONES DE APOYO, ZONA HORARIA Y OPTIMIZACIÓN
+# 2. FUNCIONES DE APOYO
 # -----------------------------------------------------------------------------
 def obtener_fecha_hora_actual():
     try:
@@ -102,17 +90,98 @@ def comprimir_y_procesar_foto(bytes_imagen, max_dimension=1280, calidad=75):
         st.error(f"Error comprimiendo foto: {e}")
         return None
 
-def guardar_foto_disco(bytes_comprimidos, comercio_nombre):
-    # NOTA: Esto sigue guardando localmente. Se perderá si Streamlit Cloud se reinicia.
+# --- NUEVA FUNCIÓN: SUBIR A GOOGLE DRIVE ---
+def subir_foto_a_drive(bytes_comprimidos, comercio_nombre):
+    """Sube una imagen a Google Drive, la hace pública y devuelve la URL."""
     if not bytes_comprimidos:
         return ""
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    nombre_limpio = re.sub(r'[^A-Za-z0-9]', '_', str(comercio_nombre))
-    nombre_archivo = f"{timestamp}_{nombre_limpio}.jpg"
-    ruta_completa = os.path.join(CARPETA_FOTOS, nombre_archivo)
-    with open(ruta_completa, "wb") as f:
-        f.write(bytes_comprimidos)
-    return ruta_completa
+    
+    try:
+        _, drive_service = get_google_services()
+        
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        nombre_limpio = re.sub(r'[^A-Za-z0-9]', '_', str(comercio_nombre))
+        nombre_archivo = f"{timestamp}_{nombre_limpio}.jpg"
+        
+        file_metadata = {
+            'name': nombre_archivo,
+            'parents': [ID_CARPETA_DRIVE]
+        }
+        media = MediaIoBaseUpload(
+            io.BytesIO(bytes_comprimidos),
+            mimetype='image/jpeg',
+            resumable=True
+        )
+        
+        uploaded_file = drive_service.files().create(
+            body=file_metadata,
+            media_body=media,
+            fields='id'
+        ).execute()
+        
+        file_id = uploaded_file.get('id')
+        
+        # Hacer el archivo público para que cualquiera con el enlace pueda verlo
+        drive_service.permissions().create(
+            fileId=file_id,
+            body={'type': 'anyone', 'role': 'reader'}
+        ).execute()
+        
+        # Devolver la URL directa de la imagen
+        return f"https://drive.google.com/uc?id={file_id}"
+        
+    except Exception as e:
+        st.error(f"Error al subir la foto a Google Drive: {e}")
+        return ""
+
+# --- LECTURA HÍBRIDA (CSV + NUBE) ---
+def obtener_todos_los_datos():
+    data_total = []
+    
+    try:
+        gsheets_client, _ = get_google_services()
+        sheet = gsheets_client.open_by_key(ID_HOJA_GOOGLE).sheet1
+        gs_data = sheet.get_all_records()
+        if gs_data:
+            data_total.extend(gs_data)
+    except Exception as e:
+        print(f"Aviso: No se pudo leer de Google Sheets ({e})")
+        
+    if os.path.exists(RUTA_AUDITORIA):
+        try:
+            df_csv = pd.read_csv(RUTA_AUDITORIA)
+            if not df_csv.empty:
+                data_total.extend(df_csv.to_dict('records'))
+        except Exception as e:
+            print(f"Aviso: No se pudo leer del CSV local ({e})")
+            
+    if not data_total:
+        return pd.DataFrame()
+        
+    df_combinado = pd.DataFrame(data_total)
+    df_combinado = df_combinado.drop_duplicates()
+    return df_combinado
+
+@st.cache_data(ttl=60)
+def obtener_comercios_finalizados():
+    df_aud = obtener_todos_los_datos()
+    if not df_aud.empty and 'Comercio' in df_aud.columns and 'Estatus' in df_aud.columns:
+        estatus_reintento = ["Cerrado temporalmente", "No desea ser visitado", "Cerrado", "No interesado"]
+        definitivos = df_aud[~df_aud['Estatus'].isin(estatus_reintento)]['Comercio'].unique().tolist()
+        df_reintentos = df_aud[df_aud['Estatus'].isin(estatus_reintento)]
+        conteo_reintentos = df_reintentos.groupby('Comercio').size()
+        descartados_segunda_visita = conteo_reintentos[conteo_reintentos >= 2].index.tolist()
+        return list(set(definitivos + descartados_segunda_visita))
+    return []
+
+@st.cache_data(ttl=60)
+def obtener_conteo_visitas_comercio(comercio_nombre):
+    df_aud = obtener_todos_los_datos()
+    if not df_aud.empty and 'Comercio' in df_aud.columns:
+        return len(df_aud[df_aud['Comercio'] == comercio_nombre])
+    return 0
+
+# ... (El resto de tus funciones como cargar_prospectos y migrar_csv_columnas se mantienen igual) ...
 
 @st.cache_data
 def cargar_prospectos():
@@ -123,44 +192,26 @@ def cargar_prospectos():
     df.columns = df.columns.str.strip()
     return df
 
-# --- FUNCIONES DE LECTURA DESDE GOOGLE SHEETS ---
-@st.cache_data(ttl=60)
-def obtener_comercios_finalizados():
+def migrar_csv_columnas():
+    if not os.path.exists(RUTA_AUDITORIA):
+        return
     try:
-        client = get_gsheets_client()
-        sheet = client.open_by_key(ID_HOJA_GOOGLE).sheet1
-        data = sheet.get_all_records()
-        if not data:
-            return []
-        
-        df_aud = pd.DataFrame(data)
-        if 'Comercio' in df_aud.columns and 'Estatus' in df_aud.columns:
-            estatus_reintento = ["Cerrado temporalmente", "No desea ser visitado", "Cerrado", "No interesado"]
-            definitivos = df_aud[~df_aud['Estatus'].isin(estatus_reintento)]['Comercio'].unique().tolist()
-            df_reintentos = df_aud[df_aud['Estatus'].isin(estatus_reintento)]
-            conteo_reintentos = df_reintentos.groupby('Comercio').size()
-            descartados_segunda_visita = conteo_reintentos[conteo_reintentos >= 2].index.tolist()
-            return list(set(definitivos + descartados_segunda_visita))
-    except Exception as e:
-        print(f"Error leyendo finalizados de GSheets: {e}")
-        return []
-    return []
+        df_check = pd.read_csv(RUTA_AUDITORIA, nrows=0)
+        df_full = pd.read_csv(RUTA_AUDITORIA)
+        nuevas_cols = ['Estado', 'Municipio', 'Parroquia']
+        cols_faltantes = [c for c in nuevas_cols if c not in df_check.columns]
+        if not cols_faltantes:
+            return
+        pos = df_full.columns.get_loc('Sucursal') + 1 if 'Sucursal' in df_full.columns else 0
+        for col in nuevas_cols:
+            if col not in df_full.columns:
+                df_full.insert(pos, col, '')
+                pos += 1
+        df_full.to_csv(RUTA_AUDITORIA, index=False, encoding='utf-8-sig')
+    except Exception:
+        pass
 
-@st.cache_data(ttl=60)
-def obtener_conteo_visitas_comercio(comercio_nombre):
-    try:
-        client = get_gsheets_client()
-        sheet = client.open_by_key(ID_HOJA_GOOGLE).sheet1
-        data = sheet.get_all_records()
-        if not data:
-            return 0
-        df_aud = pd.DataFrame(data)
-        if 'Comercio' in df_aud.columns:
-            return len(df_aud[df_aud['Comercio'] == comercio_nombre])
-    except Exception as e:
-        print(f"Error leyendo conteo de GSheets: {e}")
-    return 0
-
+migrar_csv_columnas()
 
 # =============================================================================
 # MODO 1: REGISTRO DE VISITAS DE CAMPO (ASESORES DE VENTA)
@@ -192,10 +243,9 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
         if col and col in df_prospectos.columns:
             df_prospectos[col] = df_prospectos[col].apply(normalizar_texto)
 
-    # --- INICIO DEL FILTRO EN CASCADA ---
+    # --- FILTRO EN CASCADA ---
     sucursales_disponibles = sorted(df_prospectos[col_sucursal].dropna().unique())
     sucursal_sel = st.selectbox("🏢 1. Selecciona tu Sucursal:", sucursales_disponibles)
-    
     df_actual = df_prospectos[df_prospectos[col_sucursal] == sucursal_sel].copy()
 
     estado_sel = ""
@@ -228,7 +278,6 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
 
     vendedor_sel = st.selectbox("👤 5. Selecciona tu Asesor (ID - Nombre):", vendedores_disponibles)
     df_vendedor_total = df_actual[df_actual[col_asesor].astype(str) == vendedor_sel].copy()
-    # --- FIN DEL FILTRO EN CASCADA ---
 
     completados_lista = obtener_comercios_finalizados()
     col_nombre = columnas_lower.get('nombre', 'Nombre')
@@ -353,29 +402,63 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
                         st.error("❌ **FOTO REQUERIDA:** Debes tomar la foto con la cámara antes de guardar.")
                         st.stop()
 
-                    ruta_foto_guardada = ""
+                    # --- SUBIR FOTO A DRIVE ---
+                    url_foto_drive = ""
                     if bytes_foto_final is not None:
-                        ruta_foto_guardada = guardar_foto_disco(bytes_foto_final, prospecto_sel_nombre)
+                        with st.spinner("Subiendo foto a Google Drive..."):
+                            url_foto_drive = subir_foto_a_drive(bytes_foto_final, prospecto_sel_nombre)
 
                     fecha_hora_caracas = obtener_fecha_hora_actual()
 
-                    # =========================================================
-                    # GUARDADO EN GOOGLE SHEETS
-                    # =========================================================
+                    # --- 1. GUARDADO EN CSV LOCAL ---
+                    registro = pd.DataFrame([{
+                        'Fecha_Hora': fecha_hora_caracas,
+                        'Sucursal': sucursal_sel,
+                        'Estado': estado_sel,
+                        'Municipio': municipio_sel,
+                        'Parroquia': parroquia_sel,
+                        'Asesor': vendedor_sel,
+                        'Comercio': prospecto_sel_nombre,
+                        'Estatus': estatus_visita,
+                        'Codigo_Cliente': codigo_cliente_input,
+                        'Intento_Numero': num_intentos_previos + 1,
+                        'RIF_Cliente': rif_limpio,
+                        'Telefono_Adicional': telefono_add,
+                        'Trabaja_Bebidas_Alimentos': trabaja_bebidas_alimentos,
+                        'Trabaja_Embutidos': trabaja_embutidos,
+                        'Cuales_Embutidos': cuales_embutidos,
+                        'Posee_Nevera': posee_nevera,
+                        'Posee_Rebanadora': posee_rebanadora,
+                        'Distancia_Metros': distancia_m,
+                        'Lat_GPS_Vendedor': lat_vendedor,
+                        'Lon_GPS_Vendedor': lon_vendedor,
+                        'Ruta_Foto_Evidencia': url_foto_drive, # Ahora guardamos la URL
+                        'Observaciones': observaciones
+                    }])
+
+                    try:
+                        if not os.path.exists(RUTA_AUDITORIA):
+                            registro.to_csv(RUTA_AUDITORIA, index=False, encoding='utf-8-sig')
+                        else:
+                            migrar_csv_columnas()
+                            registro.to_csv(RUTA_AUDITORIA, mode='a', header=False, index=False, encoding='utf-8-sig')
+                    except Exception as e:
+                        st.warning(f"No se pudo guardar el CSV local (pero se intentará en la nube): {e}")
+
+                    # --- 2. GUARDADO EN GOOGLE SHEETS ---
                     fila = [
                         fecha_hora_caracas, sucursal_sel, estado_sel, municipio_sel,
                         parroquia_sel, vendedor_sel, prospecto_sel_nombre, estatus_visita,
                         codigo_cliente_input, num_intentos_previos + 1, rif_limpio,
                         telefono_add, trabaja_bebidas_alimentos, trabaja_embutidos,
                         cuales_embutidos, posee_nevera, posee_rebanadora, distancia_m,
-                        lat_vendedor, lon_vendedor, ruta_foto_guardada, observaciones
+                        lat_vendedor, lon_vendedor, url_foto_drive, observaciones # URL de Drive
                     ]
 
                     try:
-                        client = get_gsheets_client()
-                        sheet = client.open_by_key(ID_HOJA_GOOGLE).sheet1
+                        gsheets_client, _ = get_google_services()
+                        sheet = gsheets_client.open_by_key(ID_HOJA_GOOGLE).sheet1
                         
-                        # Si la hoja está vacía, escribe primero los encabezados
                         if not sheet.get_all_values():
                             encabezados = [
                                 'Fecha_Hora', 'Sucursal', 'Estado', 'Municipio', 'Parroquia',
@@ -390,7 +473,6 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
                         sheet.append_row(fila)
                     except Exception as e:
                         st.error(f"❌ **Error de conexión:** No se pudo guardar en Google Sheets. Detalles: {e}")
-                        st.stop()
 
                     # Limpiar el formulario tras guardar
                     if 'foto_comprimida_bytes' in st.session_state:
@@ -413,7 +495,7 @@ if modo_app == "📱 Registro de Visitas (Vendedor)":
                     if estatus_visita in ["Cerrado", "No interesado"] and num_intentos_previos == 0:
                         st.warning("⚠️ **Visita Registrada (1er Intento):** El prospecto se mantendrá en tu lista para una segunda visita de verificación.")
                     else:
-                        st.success("🎉 **¡Visita Auditada con Éxito!** Registro guardado en la nube. Lista actualizada.")
+                        st.success("🎉 **¡Visita Auditada con Éxito!** Registro guardado. Lista actualizada.")
 
                     st.rerun()
             else:
@@ -432,57 +514,48 @@ elif modo_app == "🔐 Panel Admin / Auditoría":
     if password == "Geolab2026":
         st.success("🔓 Acceso concedido")
 
-        try:
-            client = get_gsheets_client()
-            sheet = client.open_by_key(ID_HOJA_GOOGLE).sheet1
-            data = sheet.get_all_records()
-            
-            if len(data) > 0:
-                df_auditoria = pd.DataFrame(data)
+        df_auditoria = obtener_todos_los_datos()
 
-                st.subheader("📊 Resumen General de Visitas")
-                col1, col2, col3 = st.columns(3)
-                col1.metric("Total Visitas Auditadas", len(df_auditoria))
+        if not df_auditoria.empty:
+            st.subheader("📊 Resumen General de Visitas")
+            col1, col2, col3 = st.columns(3)
+            col1.metric("Total Visitas Auditadas", len(df_auditoria))
 
-                col_asesor_aud = 'Asesor' if 'Asesor' in df_auditoria.columns else 'id_vendedor'
-                col2_val = df_auditoria[col_asesor_aud].nunique() if col_asesor_aud in df_auditoria.columns else 0
-                col2.metric("Asesores Activos", col2_val)
+            col_asesor_aud = 'Asesor' if 'Asesor' in df_auditoria.columns else 'id_vendedor'
+            col2_val = df_auditoria[col_asesor_aud].nunique() if col_asesor_aud in df_auditoria.columns else 0
+            col2.metric("Asesores Activos", col2_val)
 
-                col3.metric("Visitas Efectivas", len(df_auditoria[df_auditoria['Estatus'].str.contains("Efectiva", na=False)]))
+            col3.metric("Visitas Efectivas", len(df_auditoria[df_auditoria['Estatus'].str.contains("Efectiva", na=False)]))
 
-                st.subheader("📋 Registro Detallado de Check-ins y Encuesta")
-                st.dataframe(df_auditoria, use_container_width=True)
+            st.subheader("📋 Registro Detallado de Check-ins y Encuesta")
+            st.dataframe(df_auditoria, use_container_width=True)
 
-                st.subheader("🖼️ Visor de Evidencias Fotográficas")
-                df_con_fotos = df_auditoria[df_auditoria['Ruta_Foto_Evidencia'].notna() & (df_auditoria['Ruta_Foto_Evidencia'] != "")]
+            st.subheader("🖼️ Visor de Evidencias Fotográficas")
+            df_con_fotos = df_auditoria[df_auditoria['Ruta_Foto_Evidencia'].notna() & (df_auditoria['Ruta_Foto_Evidencia'] != "")]
 
-                if len(df_con_fotos) > 0:
-                    comercio_foto_sel = st.selectbox("Selecciona un comercio para ver su foto de evidencia:", df_con_fotos['Comercio'].unique())
-                    registro_foto = df_con_fotos[df_con_fotos['Comercio'] == comercio_foto_sel].iloc[-1]
+            if len(df_con_fotos) > 0:
+                comercio_foto_sel = st.selectbox("Selecciona un comercio para ver su foto de evidencia:", df_con_fotos['Comercio'].unique())
+                registro_foto = df_con_fotos[df_con_fotos['Comercio'] == comercio_foto_sel].iloc[-1]
 
-                    ruta_img = registro_foto['Ruta_Foto_Evidencia']
-                    if os.path.exists(ruta_img):
-                        st.image(ruta_img, caption=f"Foto evidencia de {comercio_foto_sel} - Estatus: {registro_foto['Estatus']}")
-                    else:
-                        st.warning("La foto registrada se perdió porque el servidor se reinició, pero los datos de texto están a salvo en Google Sheets.")
+                url_img = registro_foto['Ruta_Foto_Evidencia']
+                if url_img.startswith("http"):
+                    st.image(url_img, caption=f"Foto evidencia de {comercio_foto_sel} - Estatus: {registro_foto['Estatus']}")
                 else:
-                    st.info("No hay fotos de evidencia guardadas aún.")
-
-                csv_data = df_auditoria.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
-
-                st.download_button(
-                    label="📥 Descargar Reporte Completo de Visitas (CSV / Excel)",
-                    data=csv_data,
-                    file_name=f"Reporte_Auditoria_Visitas_{datetime.now().strftime('%Y%m%d')}.csv",
-                    mime="text/csv",
-                    use_container_width=True
-                )
+                    st.warning("Esta visita es antigua y la foto se guardó localmente. Es posible que ya no esté disponible.")
             else:
-                st.info("ℹ️ Aún no hay registros de visitas capturados en Google Sheets. ¡Realiza tu primera visita!")
-                
-        except Exception as e:
-            st.error(f"❌ Error de conexión al panel de administración: {e}")
-            st.info("Verifica que tu archivo secrets.toml esté bien configurado.")
+                st.info("No hay fotos de evidencia guardadas aún.")
+
+            csv_data = df_auditoria.to_csv(index=False, encoding='utf-8-sig').encode('utf-8-sig')
+
+            st.download_button(
+                label="📥 Descargar Reporte Completo de Visitas (CSV / Excel)",
+                data=csv_data,
+                file_name=f"Reporte_Auditoria_Visitas_{datetime.now().strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                use_container_width=True
+            )
+        else:
+            st.info("ℹ️ Aún no hay registros de visitas capturados en el sistema.")
             
     elif password != "":
         st.error("🔑 Clave de acceso incorrecta.")
