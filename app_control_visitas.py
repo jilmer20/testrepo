@@ -26,7 +26,7 @@ st.set_page_config(page_title="Control de Visitas GeoLab", page_icon="📍", lay
 RUTA_AUDITORIA = "Auditoria_Visitas_Campo.csv"
 CARPETA_FOTOS = "Fotos_Evidencia" # Mantenemos la carpeta local como respaldo temporal
 ID_HOJA_GOOGLE = "1g_s2Er8BAYDDJ09Rpbq_Mbssv_K9mXROLBHxfC5eQck"
-ID_CARPETA_DRIVE = "1v-EGjD6UJ8-wV4xGvxW1f78r5WxQyzsI" # <-- ¡CAMBIA ESTO!
+ID_CARPETA_DRIVE = "1v-EGjD6UJ8-wV4xGvxW1f78r5WxQyzsI" # <-- ¡CAMBIA ESTO POR TU ID DE CARPETA!
 
 if not os.path.exists(CARPETA_FOTOS):
     os.makedirs(CARPETA_FOTOS)
@@ -48,6 +48,25 @@ def get_google_services():
     gsheets_client = gspread.authorize(creds)
     drive_service = build('drive', 'v3', credentials=creds)
     return gsheets_client, drive_service
+
+# -----------------------------------------------------------------------------
+# SIDEBAR (BARRA LATERAL) - ¡AQUÍ ESTABA EL ERROR QUE FALTABA!
+# -----------------------------------------------------------------------------
+st.sidebar.title("📌 Menú GeoLab")
+modo_app = st.sidebar.radio("Selecciona el perfil:", [
+    "📱 Registro de Visitas (Vendedor)", 
+    "🔐 Panel Admin / Auditoría"
+])
+
+st.sidebar.divider()
+
+if st.sidebar.button("🔄 Recargar Datos", use_container_width=True):
+    st.cache_data.clear()
+    if 'foto_comprimida_bytes' in st.session_state:
+        del st.session_state['foto_comprimida_bytes']
+    st.session_state['cam_key_id'] += 1
+    st.sidebar.success("¡Caché borrada! Leyendo datos actualizados...")
+    st.rerun()
 
 # -----------------------------------------------------------------------------
 # 2. FUNCIONES DE APOYO
@@ -134,6 +153,15 @@ def subir_foto_a_drive(bytes_comprimidos, comercio_nombre):
         st.error(f"Error al subir la foto a Google Drive: {e}")
         return ""
 
+@st.cache_data
+def cargar_prospectos():
+    ruta_excel = "Prospectos_Asignados_y_Desbordamiento.xlsx"
+    if not os.path.exists(ruta_excel):
+        ruta_excel = r"D:\Usuarios\jmontesdeoca\Desktop\GeoLab\Exp2\Asignaciones\Prospectos_Asignados_y_Desbordamiento.xlsx"
+    df = pd.read_excel(ruta_excel, sheet_name="Prospectos_Asignados")
+    df.columns = df.columns.str.strip()
+    return df
+
 # --- LECTURA HÍBRIDA (CSV + NUBE) ---
 def obtener_todos_los_datos():
     data_total = []
@@ -180,17 +208,6 @@ def obtener_conteo_visitas_comercio(comercio_nombre):
     if not df_aud.empty and 'Comercio' in df_aud.columns:
         return len(df_aud[df_aud['Comercio'] == comercio_nombre])
     return 0
-
-# ... (El resto de tus funciones como cargar_prospectos y migrar_csv_columnas se mantienen igual) ...
-
-@st.cache_data
-def cargar_prospectos():
-    ruta_excel = "Prospectos_Asignados_y_Desbordamiento.xlsx"
-    if not os.path.exists(ruta_excel):
-        ruta_excel = r"D:\Usuarios\jmontesdeoca\Desktop\GeoLab\Exp2\Asignaciones\Prospectos_Asignados_y_Desbordamiento.xlsx"
-    df = pd.read_excel(ruta_excel, sheet_name="Prospectos_Asignados")
-    df.columns = df.columns.str.strip()
-    return df
 
 def migrar_csv_columnas():
     if not os.path.exists(RUTA_AUDITORIA):
@@ -549,7 +566,7 @@ elif modo_app == "🔐 Panel Admin / Auditoría":
 
             st.download_button(
                 label="📥 Descargar Reporte Completo de Visitas (CSV / Excel)",
-                data=csv_data,
+                data=df_auditoria.to_csv(index=False).encode('utf-8-sig'),
                 file_name=f"Reporte_Auditoria_Visitas_{datetime.now().strftime('%Y%m%d')}.csv",
                 mime="text/csv",
                 use_container_width=True
